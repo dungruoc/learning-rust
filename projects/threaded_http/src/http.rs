@@ -55,13 +55,51 @@ impl Response {
     pub fn into_bytes(&self) -> Vec<u8> {
         let mut response = format!("HTTP/1.1 {} {}\r\n", self.status_code, self.status_text);
         for (k, v) in &self.headers {
-            response.push_str(&format!("{} {}\r\n", k, v));
+            response.push_str(&format!("{}: {}\r\n", k, v));
         }
         response.push_str("Connection: close\r\n");
         response.push_str("\r\n");
+
+        println!("resp: {}", response);
+
         let mut bytes = response.into_bytes();
         bytes.extend_from_slice(&self.body);
         bytes
+    }
+}
+
+struct HttpError {
+    error_code: u16,
+    error_text: String,
+}
+
+impl HttpError {
+    pub fn new(error_code: u16) -> Self {
+        let error_text = match error_code {
+            400 => "Bad Request",
+            403 => "Forbiden",
+            404 => "Not Found",
+            405 => "Method Not Allowed",
+            500 => "Internal Server Error",
+            _ => "Unknow Error",
+        };
+
+        HttpError {
+            error_code,
+            error_text: error_text.to_string(),
+        }
+    }
+
+    pub fn to_response(&self) -> Response {
+        let resp = Response::new(self.error_code, &self.error_text);
+        let body_text = format!("{} {}", self.error_code, self.error_text);
+        return resp.with_body_text(body_text);
+    }
+
+    pub fn to_response_ext(&self, description: &str) -> Response {
+        let resp = Response::new(self.error_code, &self.error_text);
+        let body_text = format!("{} {}: {}", self.error_code, self.error_text, description);
+        return resp.with_body_text(body_text);
     }
 }
 
@@ -148,8 +186,7 @@ impl Server {
         let validated_path = match Self::validate_path(path) {
             Some(p) => p,
             None => {
-                let resp = Response::new(400, "Bad Request");
-                return resp.with_body_text("400 Bad Request: Invalid path".to_string());
+                return HttpError::new(400).to_response_ext("Invalid path");
             }
         };
 
@@ -160,22 +197,19 @@ impl Server {
         let canonical = match file_path.canonicalize() {
             Ok(p) => p,
             Err(_) => {
-                let resp = Response::new(404, "Not Found");
-                return resp.with_body_text("404 Not Found".to_string());
+                return HttpError::new(404).to_response();
             }
         };
 
         let serve_dir_canonical = match serve_dir.canonicalize() {
             Ok(p) => p,
             Err(_) => {
-                let resp = Response::new(500, "Internal Server Error");
-                return resp.with_body_text("500 Internal Server Error".to_string());
+                return HttpError::new(500).to_response();
             }
         };
 
         if !canonical.starts_with(&serve_dir_canonical) {
-            let resp = Response::new(403, "Forbidden");
-            return resp.with_body_text("403 Forbidden".to_string());
+            return HttpError::new(403).to_response();
         }
 
         let content_type = Self::guess_content_type(&validated_path);
@@ -185,8 +219,7 @@ impl Server {
             let metadata = match fs::metadata(&canonical) {
                 Ok(m) => m,
                 Err(_) => {
-                    let resp = Response::new(404, "Not Found");
-                    return resp.with_body_text("404 Not Found".to_string());
+                    return HttpError::new(404).to_response();
                 }
             };
 
@@ -202,15 +235,13 @@ impl Server {
         let mut file = match fs::File::open(&canonical) {
             Ok(f) => f,
             Err(_) => {
-                let resp = Response::new(404, "Not Found");
-                return resp.with_body_text("404 Not Found".to_string());
+                return HttpError::new(404).to_response();
             }
         };
 
         let mut body = Vec::new();
         if let Err(_) = file.read_to_end(&mut body) {
-            let resp = Response::new(500, "Internal Server Error");
-            return resp.with_body_text("500 Internal Server Error".to_string());
+            return HttpError::new(500).to_response();
         }
 
         Response::new(200, "OK").with_body(body, content_type)
@@ -228,38 +259,32 @@ impl Server {
         let binding = http_request.join("\r\n");
 
         // Parse the request
-        let request = match Request::parse_request(binding.as_bytes()) {
-            Some(req) => req,
-            None => {
-                let response = Response::new(400, "Bad Request")
-                    .with_body_text("400 Bad Request: Unable to parse request".to_string());
-                let _ = socket.write_all(&response.into_bytes());
-                return;
-            }
-        };
+        let response = if let Some(request) = Request::parse_request(binding.as_bytes()) {
+            println!(
+                "{} {} {} -> {}",
+                request.method,
+                request.path,
+                request
+                    .headers
+                    .get("host")
+                    .map(|h| h.as_str())
+                    .unwrap_or("-"),
+                socket.local_addr().unwrap()
+            );
 
-        println!(
-            "{} {} {} -> {}",
-            request.method,
-            request.path,
-            request
-                .headers
-                .get("host")
-                .map(|h| h.as_str())
-                .unwrap_or("-"),
-            socket.local_addr().unwrap()
-        );
-
-        // Route the request
-        let response = match request.method.as_str() {
-            "GET" => Self::serve_file(&request.path, &serve_dir, false),
-            "HEAD" => Self::serve_file(&request.path, &serve_dir, true),
-            _ => {
-                let mut resp = Response::new(405, "Method Not Allowed");
-                resp.headers
-                    .insert("Allow".to_string(), "GET, HEAD".to_string());
-                resp.with_body_text("405 Method Not Allowed".to_string())
+            // Route the request
+            match request.method.as_str() {
+                "GET" => Self::serve_file(&request.path, &serve_dir, false),
+                "HEAD" => Self::serve_file(&request.path, &serve_dir, true),
+                _ => {
+                    let mut resp = HttpError::new(405).to_response();
+                    resp.headers
+                        .insert("Allow".to_string(), "GET, HEAD".to_string());
+                    resp
+                }
             }
+        } else {
+            HttpError::new(400).to_response_ext("Unable to parse request")
         };
 
         // Send the response
