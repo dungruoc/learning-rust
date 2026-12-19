@@ -1,11 +1,13 @@
 use std::{
     collections::HashMap,
-    fs,
+    fs::{self, Metadata},
     io::{BufRead, BufReader, Read, Write},
     net::TcpStream,
     path::PathBuf,
     sync::Arc,
 };
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub struct Request {
     method: String,
@@ -19,8 +21,6 @@ pub struct Response {
     headers: HashMap<String, String>,
     body: Vec<u8>,
 }
-
-pub struct Server {}
 
 impl Response {
     pub fn new(status_code: u16, status_text: &str) -> Self {
@@ -134,7 +134,20 @@ impl Request {
     }
 }
 
-impl Server {
+struct WebFileServer<'a> {
+    serve_dir: &'a PathBuf,
+}
+
+struct FileCanonical {
+    canonical: PathBuf,
+    content_type: String,
+}
+
+impl<'a> WebFileServer<'a> {
+    pub fn new(serve_dir: &'a PathBuf) -> Self {
+        WebFileServer { serve_dir }
+    }
+
     fn guess_content_type(path: &str) -> &str {
         let ext = std::path::Path::new(path)
             .extension()
@@ -181,58 +194,91 @@ impl Server {
         }
     }
 
-    fn serve_file(path: &str, serve_dir: &PathBuf, head_only: bool) -> Response {
-        println!("Serving {:?} {:?}", path, serve_dir);
+    fn get_canonical(&self, path: &str) -> Result<FileCanonical, Response> {
+        println!("Serving {:?} {:?}", path, &self.serve_dir);
         let validated_path = match Self::validate_path(path) {
             Some(p) => p,
             None => {
-                return HttpError::new(400).to_response_ext("Invalid path");
+                return Err(HttpError::new(400).to_response_ext("Invalid path"));
             }
         };
 
-        let file_path = serve_dir.join(&validated_path);
+        let file_path = self.serve_dir.join(&validated_path);
         println!("file_path {:?}", file_path);
 
         // Canonicalize the path and verify it stays within serve_dir
         let canonical = match file_path.canonicalize() {
             Ok(p) => p,
             Err(_) => {
-                return HttpError::new(404).to_response();
+                return Err(HttpError::new(404).to_response());
             }
         };
 
-        let serve_dir_canonical = match serve_dir.canonicalize() {
+        let serve_dir_canonical = match self.serve_dir.canonicalize() {
             Ok(p) => p,
             Err(_) => {
-                return HttpError::new(500).to_response();
+                return Err(HttpError::new(500).to_response());
             }
         };
 
         if !canonical.starts_with(&serve_dir_canonical) {
-            return HttpError::new(403).to_response();
+            return Err(HttpError::new(403).to_response());
         }
 
-        let content_type = Self::guess_content_type(&validated_path);
+        let content_type = Self::guess_content_type(&validated_path).to_string();
+
+        Ok(FileCanonical {
+            canonical,
+            content_type,
+        })
+    }
+
+    fn read_metadata(file_canonical: &FileCanonical) -> Option<Metadata> {
+        // For HEAD, we only need metadata, not the body
+        match fs::metadata(&file_canonical.canonical) {
+            Ok(m) => Some(m),
+            Err(_) => None,
+        }
+    }
+
+    fn get_head_only(file_canonical: &FileCanonical) -> Response {
+        // For HEAD, we only need metadata, not the body
+        let metadata = match Self::read_metadata(&file_canonical) {
+            Some(m) => m,
+            _ => {
+                return HttpError::new(404).to_response();
+            }
+        };
+
+        let mut resp = Response::new(200, "OK");
+        resp.headers
+            .insert("Content-Length".to_string(), metadata.len().to_string());
+        resp.headers.insert(
+            "Content-Type".to_string(),
+            file_canonical.content_type.clone(),
+        );
+        resp
+    }
+}
+
+pub struct Server {}
+
+impl Server {
+    fn serve_file(path: &str, serve_dir: &PathBuf, head_only: bool) -> Response {
+        let file_server = WebFileServer::new(serve_dir);
+        let file_canonical = match file_server.get_canonical(path) {
+            Ok(fc) => fc,
+            Err(resp) => {
+                return resp;
+            }
+        };
 
         if head_only {
-            // For HEAD, we only need metadata, not the body
-            let metadata = match fs::metadata(&canonical) {
-                Ok(m) => m,
-                Err(_) => {
-                    return HttpError::new(404).to_response();
-                }
-            };
-
-            let mut resp = Response::new(200, "OK");
-            resp.headers
-                .insert("Content-Length".to_string(), metadata.len().to_string());
-            resp.headers
-                .insert("Content-Type".to_string(), content_type.to_string());
-            return resp;
+            return WebFileServer::get_head_only(&file_canonical);
         }
 
         // For GET, read the file
-        let mut file = match fs::File::open(&canonical) {
+        let mut file = match fs::File::open(&file_canonical.canonical) {
             Ok(f) => f,
             Err(_) => {
                 return HttpError::new(404).to_response();
@@ -244,11 +290,11 @@ impl Server {
             return HttpError::new(500).to_response();
         }
 
-        Response::new(200, "OK").with_body(body, content_type)
+        Response::new(200, "OK").with_body(body, &file_canonical.content_type)
     }
 
-    pub fn handle_connection(mut socket: TcpStream, serve_dir: Arc<PathBuf>) {
-        let buf_reader = BufReader::new(&socket);
+    fn read_request(socket: &mut TcpStream) -> Option<Request> {
+        let buf_reader = BufReader::new(socket);
         let http_request: Vec<_> = buf_reader
             .lines()
             .map(|result| result.unwrap())
@@ -258,8 +304,12 @@ impl Server {
         println!("Request: {http_request:#?}");
         let binding = http_request.join("\r\n");
 
+        Request::parse_request(binding.as_bytes())
+    }
+
+    pub fn handle_connection(socket: &mut TcpStream, serve_dir: Arc<PathBuf>) {
         // Parse the request
-        let response = if let Some(request) = Request::parse_request(binding.as_bytes()) {
+        let response = if let Some(request) = Self::read_request(socket) {
             println!(
                 "{} {} {} -> {}",
                 request.method,
@@ -289,5 +339,84 @@ impl Server {
 
         // Send the response
         let _ = socket.write_all(&response.into_bytes());
+    }
+}
+
+pub struct AsyncServer;
+
+impl AsyncServer {
+    async fn serve_file(path: &str, serve_dir: &PathBuf, head_only: bool) -> Response {
+        let file_server = WebFileServer::new(serve_dir);
+        let file_canonical = match file_server.get_canonical(path) {
+            Ok(fc) => fc,
+            Err(resp) => {
+                return resp;
+            }
+        };
+
+        if head_only {
+            return WebFileServer::get_head_only(&file_canonical);
+        }
+
+        // For GET, read the file
+        let mut file = match tokio::fs::File::open(&file_canonical.canonical).await {
+            Ok(f) => f,
+            Err(_) => {
+                return HttpError::new(404).to_response();
+            }
+        };
+
+        let mut body = Vec::new();
+        if let Err(_) = file.read_to_end(&mut body).await {
+            return HttpError::new(500).to_response();
+        }
+
+        Response::new(200, "OK").with_body(body, &file_canonical.content_type)
+    }
+
+    async fn read_request(socket: &mut tokio::net::TcpStream) -> Option<Request> {
+        let mut buf = vec![0u8; 8192];
+
+        // Read data from the socket
+        let n = match socket.read(&mut buf).await {
+            Ok(0) => return None, // client closed immediately
+            Ok(n) => n,
+            Err(_) => return None,
+        };
+
+        Request::parse_request(&buf[..n])
+    }
+
+    pub async fn handle_connection(socket: &mut tokio::net::TcpStream, serve_dir: Arc<PathBuf>) {
+        let response = if let Some(request) = Self::read_request(socket).await {
+            println!(
+                "{} {} {} -> {}",
+                request.method,
+                request.path,
+                request
+                    .headers
+                    .get("host")
+                    .map(|h| h.as_str())
+                    .unwrap_or("-"),
+                socket.local_addr().unwrap()
+            );
+
+            // Route the request
+            match request.method.as_str() {
+                "GET" => Self::serve_file(&request.path, &serve_dir, false).await,
+                "HEAD" => Self::serve_file(&request.path, &serve_dir, true).await,
+                _ => {
+                    let mut resp = HttpError::new(405).to_response();
+                    resp.headers
+                        .insert("Allow".to_string(), "GET, HEAD".to_string());
+                    resp
+                }
+            }
+        } else {
+            HttpError::new(400).to_response_ext("Unable to parse request")
+        };
+
+        // Send the response
+        let _ = socket.write_all(&response.into_bytes()).await;
     }
 }

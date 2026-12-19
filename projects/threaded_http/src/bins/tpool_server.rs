@@ -32,10 +32,10 @@ fn main() {
     let listener = TcpListener::bind(addr).unwrap();
     for stream in listener.incoming() {
         println!("New incoming stream");
-        let stream = stream.unwrap();
+        let mut stream = stream.unwrap();
         let dir = Arc::clone(&serve_dir);
         pool.execute(move || {
-            Server::handle_connection(stream, dir);
+            Server::handle_connection(&mut stream, dir);
         });
     }
 }

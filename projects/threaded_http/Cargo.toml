@@ -5,3 +5,13 @@ edition = "2024"
 
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"] }
+tokio = { version = "1.54.2", features = ["full"] }
+
+[[bin]]
+name = "th_http"
+path = "src/bins/tpool_server.rs"
+
+
+[[bin]]
+name = "async_http"
+path = "src/bins/async_server.rs"
