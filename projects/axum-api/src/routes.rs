@@ -5,8 +5,8 @@ use std::sync::Arc;
 use axum::{Router, routing::get};
 
 use crate::{
+    handlers::{about, index},
     routes::users::user_routes,
-    services::{about, index},
     state::AppState,
 };
 

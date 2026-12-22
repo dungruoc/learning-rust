@@ -19,3 +19,8 @@ pub struct UpdateUser {
     pub name: String,
     pub email: String,
 }
+
+#[derive(Debug, Deserialize)]
+pub struct SearchString {
+    pub contains: String,
+}

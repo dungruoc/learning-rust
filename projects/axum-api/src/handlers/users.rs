@@ -2,12 +2,12 @@ use std::sync::Arc;
 
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
 };
 
 use crate::{
-    models::user::{CreateUser, UpdateUser, User},
+    models::user::{CreateUser, SearchString, UpdateUser, User},
     state::AppState,
 };
 
@@ -85,4 +85,21 @@ pub async fn delete_user(Path(id): Path<i64>, State(state): State<Arc<AppState>>
     } else {
         StatusCode::NO_CONTENT
     }
+}
+
+pub async fn search_user(
+    Query(search): Query<SearchString>,
+    State(state): State<Arc<AppState>>,
+) -> Json<Vec<User>> {
+    let pattern = format!("%{}%", search.contains);
+    let users = sqlx::query_as::<_, User>(
+        "SELECT id, name, email FROM users WHERE name LIKE ? OR email LIKE ?",
+    )
+    .bind(pattern.clone())
+    .bind(pattern)
+    .fetch_all(&state.db_pool)
+    .await
+    .unwrap();
+
+    Json(users)
 }
